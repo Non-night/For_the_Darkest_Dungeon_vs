@@ -330,6 +330,37 @@ namespace For_the_Darkest_Dungeon.Completion
 			return false;
 		}
 
+		/// <summary>
+		/// 按当前整个 effect 块的主类型选择副类型，忽略注释和字符串中的伪关键字。
+		/// 自由 ID 类型或没有固定副类型的主类型不提供无关的枚举候选。
+		/// </summary>
+		private List<string> GetBuffSubTypeCompletionValues(ITextSnapshot snapshot, int currentLineNumber)
+		{
+			if (!TryGetEffectBlockRange(snapshot, currentLineNumber, out int startLine, out int endLine))
+				return new List<string>();
+
+			string blockText = string.Join("\n", Enumerable.Range(startLine, endLine - startLine + 1)
+				.Select(lineNumber => snapshot.GetLineFromLineNumber(lineNumber).GetText()));
+			foreach (Match token in Regex.Matches(blockText,
+				@"//[^\r\n]*|""[^""]*""|(?<!\S)\.buff_type\s+(?:""(?<quoted>[^""]*)""|(?<plain>[^\s""]+))"))
+			{
+				if (!token.Groups["quoted"].Success && !token.Groups["plain"].Success)
+					continue;
+
+				string buffType = token.Groups["quoted"].Success
+					? token.Groups["quoted"].Value : token.Groups["plain"].Value;
+				if (!DarkestEffectsData.SubFreeBuffTypes.Contains(buffType) &&
+					DarkestEffectsData.BuffTypeToSubTypesMap.TryGetValue(buffType, out HashSet<string> subTypes))
+				{
+					return subTypes.OrderBy(value => value, StringComparer.Ordinal).ToList();
+				}
+
+				return new List<string>();
+			}
+
+			return new List<string>();
+		}
+
 		private bool TryGetEffectParameterCompletion(
 			ITextSnapshot snapshot,
 			int lineStart,
@@ -401,6 +432,14 @@ namespace For_the_Darkest_Dungeon.Completion
 				values == null ||
 				values.Count == 0)
 				return false;
+
+			// 副类型补全以同一 effect 的主类型为准，兼容主类型写在光标后方或其他行。
+			if (keyword == ".buff_sub_type")
+			{
+				values = GetBuffSubTypeCompletionValues(snapshot, snapshot.GetLineNumberFromPosition(curPos));
+				if (values.Count == 0)
+					return false;
+			}
 
 			if (!appendClosingQuote)
 			{

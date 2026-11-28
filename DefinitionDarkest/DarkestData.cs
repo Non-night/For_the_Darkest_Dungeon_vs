@@ -741,7 +741,7 @@ namespace For_the_Darkest_Dungeon.DefinitionDarkest
 				".requires_burning",
 				".dmg_per_burn_stack",
 				".copy_burn_behind",
-                // 新版英雄战斗技能专属开关，不扩展到其他技能 Header。
+                // 新版英雄技能开关适用于 combat_skill 和 combat_move_skill。
                 ".ai_valid", ".counts_towards_skill_limit", ".skill_visible", ".force_selection"
 			} },
             { "combat_move_skill:", new List<string> {
@@ -812,7 +812,9 @@ namespace For_the_Darkest_Dungeon.DefinitionDarkest
                 ".can_display_performer_selection_after_turn",
 				".requires_burning",
 				".dmg_per_burn_stack",
-				".copy_burn_behind"
+				".copy_burn_behind",
+                // 移动位置同样属于英雄技能，允许四个新版布尔开关。
+                ".ai_valid", ".counts_towards_skill_limit", ".skill_visible", ".force_selection"
 			} },
             { "id_index:", new List<string> { ".index"} },
             { "sorting_index:", new List<string> { ".index"} },

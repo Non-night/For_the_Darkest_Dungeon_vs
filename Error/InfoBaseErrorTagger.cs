@@ -498,6 +498,16 @@ namespace For_the_Darkest_Dungeon.Error
 						// Info / Art / Override 允许关键字参数跨行。
 					}
 
+					// 在 Header 上说明移动位置的固定展示及不计数量规则，不依赖两个开关的声明或取值。
+					if (currentLineIsHeader && currentHeader == "combat_move_skill:")
+					{
+						yield return CreateSuggestion(
+							snapshot,
+							line.Start.Position + headerMatch.Index,
+							headerMatch.Length,
+							"combat_move_skill 可以定义非移动技能；无论是否设置 .force_selection（必须选中），此位置的技能都会无视一切限制，显示在战斗中的移动位置。无论是否填写 .counts_towards_skill_limit，或将其设为 true / false，此位置的技能都不会计入技能数量限制。");
+					}
+
 					// 4. 检查当前行所有关键字。
 					foreach (RegexMatch match in KeywordRegex.Matches(codeText))
 					{
