@@ -1345,8 +1345,8 @@ namespace For_the_Darkest_Dungeon.Error
 								string actualValue = isQuoted ? valInQuote : valPlain;
 
 								bool isParamValid = validValues.Contains(actualValue);
-								// Buff 来源和抗性 ID 的示例不构成完整枚举，只校验非空，保留已知值补全。
-								if (keyword == ".requires_bsrc" || keyword == ".force_resist_type")
+								// Buff 来源允许自定义 ID；force_resist_type 必须通过八种抗性的枚举校验。
+								if (keyword == ".requires_bsrc")
 								{
 									isParamValid = !string.IsNullOrWhiteSpace(actualValue);
 								}

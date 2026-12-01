@@ -510,6 +510,16 @@ namespace For_the_Darkest_Dungeon.Error
 							continue;
 
 						string keyword = match.Value;
+
+						// 仅对移动位置显式声明的两个开关提示，各自标记对应关键字。
+						if (currentHeader == "combat_move_skill:" &&
+							(keyword == ".force_selection" || keyword == ".counts_towards_skill_limit"))
+						{
+							string suggestion = keyword == ".force_selection"
+								? "无论是否设置 .force_selection 或将其设为 true / false，此位置的技能都会无视一切限制，显示在战斗中的移动位置。"
+								: "无论是否填写 .counts_towards_skill_limit 或将其设为 true / false，此位置的技能都不会计入技能数量限制。";
+							yield return CreateSuggestion(snapshot, line.Start.Position + match.Index, match.Length, suggestion);
+						}
 						bool isValid = false;
 						string errorMsg = $"无效的关键字: {keyword}";
 
