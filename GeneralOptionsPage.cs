@@ -103,6 +103,12 @@ namespace For_the_Darkest_Dungeon
 	[Guid("A4C67610-1A2E-4CF1-9F42-2C2A5A597A5D")]
 	public class GeneralOptionsPage : DialogPage
 	{
+		[Category("Compatibility")]
+		[DisplayName("目标游戏版本")]
+		[Description("选择游戏的读取规则与容量，不是 Visual Studio 版本。默认使用新版 Win64 Build 28385；旧版 Win32 Build 25869 使用较小的已核实容量及旧版治愈顺序检查。")]
+		[DefaultValue(DarkestGameBuild.Win64Build28385)]
+		public DarkestGameBuild TargetGameBuild { get; set; } = DarkestGameBuild.Win64Build28385;
+
 		[Category("General")]
 		[DisplayName("启用 Ctrl+/ 快捷注释")]
 		[Description("控制是否对所有 *.darkest 文件启用 Ctrl+/ 多行快捷注释与取消注释功能。")]
