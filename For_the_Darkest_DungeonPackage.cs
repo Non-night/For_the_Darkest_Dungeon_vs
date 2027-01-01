@@ -51,6 +51,8 @@ namespace For_the_Darkest_Dungeon
             // Do any initialization that requires the UI thread after switching to the UI thread.
             await this.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
             Instance = this;
+            // 只绑定 VS 已加载的真实设置页，避免布尔补全的临时默认页覆盖游戏版本。
+            DarkestGameCompatibility.Register(GetDialogPage(typeof(GeneralOptionsPage)) as GeneralOptionsPage);
         }
 
         #endregion

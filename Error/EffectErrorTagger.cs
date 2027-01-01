@@ -23,16 +23,6 @@ namespace For_the_Darkest_Dungeon.Error
         private readonly Regex _stringRegex = new Regex(@"""([^""]*)""", RegexOptions.Compiled);
         private readonly Regex _nextParamRegex = new Regex(@"^\s+(?:""([^""]*)""|(-?\d+(?:\.\d+)?%?|[a-zA-Z0-9_]+))", RegexOptions.Compiled);
 
-		private static readonly string[] DotKeywordsToCheck = new[]
-		{
-			".dotBleed",
-			".dotPoison",
-			".dotStress",
-			".dotHpHeal",
-			".dotShuffle",
-			".dotBurn"
-		};
-
 		// 以下关键字需要检查饰品目标；允许的目标取决于具体字段。
 		private static readonly string[] TrinketTargetKeywords = new[]
 		{
@@ -59,44 +49,8 @@ namespace For_the_Darkest_Dungeon.Error
 			if (e.Changes.Count == 0)
 				return;
 
-			int start = e.Changes.Min(c => c.NewSpan.Start);
-			int end = e.Changes.Max(c => c.NewSpan.End);
-
-			ITextSnapshotLine startLine = snapshot.GetLineFromPosition(Math.Min(start, snapshot.Length));
-			ITextSnapshotLine endLine = snapshot.GetLineFromPosition(Math.Min(end, snapshot.Length));
-
-			bool needsFullTailRefresh = e.Changes.Any(c =>
-			{
-				string newText = c.NewText ?? "";
-				string oldText = c.OldText ?? "";
-
-				// 换行变化可能影响块结构
-				if (newText.Contains("\n") || newText.Contains("\r") ||
-					oldText.Contains("\n") || oldText.Contains("\r"))
-					return true;
-
-				// 当前修改涉及 effect: / 冒号结构，才刷新后续
-				string changedLineText = startLine.GetText();
-				return changedLineText.Contains("effect:") || changedLineText.Contains(":");
-			});
-
-			if (needsFullTailRefresh)
-			{
-				TagsChanged?.Invoke(
-					this,
-					new SnapshotSpanEventArgs(
-						new SnapshotSpan(snapshot, startLine.Start, snapshot.Length - startLine.Start)));
-			}
-			else
-			{
-				int spanStart = startLine.Start.Position;
-				int spanEnd = endLine.End.Position;
-
-				TagsChanged?.Invoke(
-					this,
-					new SnapshotSpanEventArgs(
-						new SnapshotSpan(snapshot, spanStart, spanEnd - spanStart)));
-			}
+            // 静态检查跨越整个 Effect；任意字段变化都可能影响块内其他行的诊断。
+            TagsChanged?.Invoke(this, new SnapshotSpanEventArgs(new SnapshotSpan(snapshot, 0, snapshot.Length)));
 		}
 
 		/// <summary>
@@ -104,30 +58,13 @@ namespace For_the_Darkest_Dungeon.Error
 		/// </summary>
 		private bool IsInsideEffectBlock(ITextSnapshot snapshot, int fromLineNumber)
         {
-            // 向上遍历，直到找到一个包含冒号的行
-            for (int i = fromLineNumber; i >= 0; i--)
-            {
-                var line = snapshot.GetLineFromLineNumber(i);
-                string text = line.GetText().Trim();
-
-                // 跳过空行和注释
-                if (string.IsNullOrWhiteSpace(text) || text.StartsWith("//"))
-                    continue;
-
-                // 检查这行是否有冒号（作为 Header）
-                // 排除字符串内的冒号
-                int colonIndex = GetFirstLogicalColon(line.GetText());
-
-                if (colonIndex != -1)
-                {
-                    string header = line.GetText().Substring(0, colonIndex + 1).Trim();
-                    // 如果是 effect: 则是合法的块开始
-                    return header.Equals("effect:", StringComparison.OrdinalIgnoreCase);
-                }
-
-                // 如果这行没有冒号，且不是空行/注释，说明它本身也是属性行，继续向上找 Header
-            }
-            return false;
+            if (fromLineNumber < 0) return false;
+            var line = snapshot.GetLineFromLineNumber(fromLineNumber);
+            string code = DarkestStaticSyntax.GetCodeText(snapshot, line.Start.Position, line.End.Position - line.Start.Position);
+            int position = line.Start.Position + code.TakeWhile(char.IsWhiteSpace).Count();
+            return DarkestStaticSyntax.GetRecords(snapshot).Any(record =>
+                record.Start <= position && position < record.End &&
+                record.Header.Equals("effect:", StringComparison.OrdinalIgnoreCase));
         }
 
 		/// <summary>
@@ -236,62 +173,20 @@ namespace For_the_Darkest_Dungeon.Error
 			out int blockStart,
 			out int blockEnd,
 			out string blockCodeText)
-		{
-			blockStart = 0;
-			blockEnd = 0;
-			blockCodeText = string.Empty;
-
-			int effectStartLine = -1;
-			for (int i = lineNumber; i >= 0; i--)
-			{
-				ITextSnapshotLine currentLine = snapshot.GetLineFromLineNumber(i);
-				string currentCodeText = TrimCommentFromLine(currentLine.GetText());
-				int colonIndex = GetFirstLogicalColon(currentCodeText);
-
-				if (colonIndex != -1)
-				{
-					string header = currentCodeText.Substring(0, colonIndex + 1).Trim();
-					if (header.Equals("effect:", StringComparison.OrdinalIgnoreCase))
-					{
-						effectStartLine = i;
-						break;
-					}
-				}
-			}
-
-			if (effectStartLine == -1)
-				return false;
-
-			int effectEndLine = snapshot.LineCount - 1;
-			for (int i = effectStartLine + 1; i < snapshot.LineCount; i++)
-			{
-				ITextSnapshotLine currentLine = snapshot.GetLineFromLineNumber(i);
-				string currentCodeText = TrimCommentFromLine(currentLine.GetText());
-				int colonIndex = GetFirstLogicalColon(currentCodeText);
-
-				if (colonIndex != -1)
-				{
-					string header = currentCodeText.Substring(0, colonIndex + 1).Trim();
-					if (header.Equals("effect:", StringComparison.OrdinalIgnoreCase))
-					{
-						effectEndLine = i - 1;
-						break;
-					}
-				}
-			}
-
-			var parts = new List<string>();
-			for (int i = effectStartLine; i <= effectEndLine; i++)
-			{
-				ITextSnapshotLine currentLine = snapshot.GetLineFromLineNumber(i);
-				parts.Add(TrimCommentFromLine(currentLine.GetText()));
-			}
-
-			blockStart = snapshot.GetLineFromLineNumber(effectStartLine).Start.Position;
-			blockEnd = snapshot.GetLineFromLineNumber(effectEndLine).End.Position;
-			blockCodeText = string.Join("\n", parts);
-			return true;
-		}
+        {
+            var line = snapshot.GetLineFromLineNumber(lineNumber);
+            string code = DarkestStaticSyntax.GetCodeText(snapshot, line.Start.Position, line.End.Position - line.Start.Position);
+            // 以去注释后的首个非空白字符定位，兼容缩进的 Header。
+            int position = line.Start.Position + code.TakeWhile(char.IsWhiteSpace).Count();
+            var record = DarkestStaticSyntax.GetRecords(snapshot).FirstOrDefault(candidate =>
+                candidate.Header.Equals("effect:", StringComparison.OrdinalIgnoreCase) &&
+                candidate.Start <= position &&
+                position < candidate.End);
+            blockStart = record?.Start ?? 0;
+            blockEnd = record?.End ?? 0;
+            blockCodeText = record == null ? string.Empty : DarkestStaticSyntax.GetCodeText(snapshot, record.Start, record.End - record.Start);
+            return record != null;
+        }
         private int GetFirstLogicalColon(string lineText)
         {
             var stringMatches = _stringRegex.Matches(lineText).Cast<RegexMatch>();
@@ -662,9 +557,25 @@ namespace For_the_Darkest_Dungeon.Error
 
 		public IEnumerable<ITagSpan<IErrorTag>> GetTags(NormalizedSnapshotSpanCollection spans)
         {
+            // 块级规则每个快照仅运行一次；字节预算统一由主线解析器处理。
+            foreach (var snapshot in spans.Select(s => s.Snapshot).Distinct())
+            {
+                foreach (var diagnostic in EffectStaticRules.Analyze(snapshot, DarkestGameCompatibility.UseLegacyWin32))
+                {
+                    var diagnosticSpan = new SnapshotSpan(snapshot, diagnostic.Start, diagnostic.Length);
+                    if (spans.Any(requested => requested.Snapshot == snapshot && requested.IntersectsWith(diagnosticSpan)))
+                        yield return new TagSpan<IErrorTag>(diagnosticSpan, new ErrorTag(
+                            diagnostic.Warning ? PredefinedErrorTypeNames.Warning : PredefinedErrorTypeNames.SyntaxError,
+                            diagnostic.Message));
+                }
+                foreach (var diagnostic in DarkestStaticSyntax.ValidateRecordLengths(snapshot, false))
+                    if (spans.Any(requested => requested.Snapshot == snapshot && requested.IntersectsWith(diagnostic.Span)))
+                        yield return diagnostic;
+            }
             foreach (var span in spans)
             {
                 var snapshot = span.Snapshot;
+                string maskedText = DarkestStaticSyntax.GetCodeText(snapshot, 0, snapshot.Length);
                 int startLine = snapshot.GetLineNumberFromPosition(span.Start);
                 int endLine = snapshot.GetLineNumberFromPosition(span.End);
 
@@ -681,9 +592,7 @@ namespace For_the_Darkest_Dungeon.Error
 					// SnapshotSpan 的位置仍然基于原始 lineText 的下标。
 					// ------------------------------------------------------------
 					int commentIndex = GetCommentStartIndex(lineText);
-					string codeText = commentIndex >= 0
-						? lineText.Substring(0, commentIndex)
-						: lineText;
+                    string codeText = maskedText.Substring(line.Start.Position, lineText.Length);
 
 					// 空行、纯注释行不产生任何错误。
 					if (string.IsNullOrWhiteSpace(codeText))
@@ -772,7 +681,7 @@ namespace For_the_Darkest_Dungeon.Error
                     var stringMatches = _stringRegex.Matches(codeText).Cast<RegexMatch>().ToList();
                     var stringSpans = stringMatches.Select(m => new Span(m.Index, m.Length)).ToList();
 
-					var seenDotKeywords = new Dictionary<string, RegexMatch>(StringComparer.Ordinal);
+
 
 					foreach (RegexMatch match in _keywordRegex.Matches(codeText))
                     {
@@ -892,18 +801,6 @@ namespace For_the_Darkest_Dungeon.Error
 							continue;
 						}
 
-						if (keyword == ".heal" &&
-							HasLaterKeyword(codeText, match.Index, ".healstress", stringSpans))
-						{
-							yield return new TagSpan<IErrorTag>(
-								new SnapshotSpan(snapshot, line.Start + match.Index, match.Length),
-								new ErrorTag(
-									PredefinedErrorTypeNames.SyntaxError,
-									".heal 写在 .healstress 前时不生效"));
-
-							continue;
-						}
-
 						if (keyword == ".cure")
 						{
 							yield return new TagSpan<IErrorTag>(
@@ -923,40 +820,6 @@ namespace For_the_Darkest_Dungeon.Error
 									".cure 写在 .cure_disease 前时不生效，建议调整顺序或换用.cure_bleed和.cure_poison"));
 
 							continue;
-						}
-
-						// ------------------------------------------------------------
-						// dot 系列互斥检测：
-						//
-						// 这些关键字在同一个 effect 中不能同时出现任意两个：
-						// .dotBleed / .dotPoison / .dotStress / .dotHpHeal / .dotShuffle
-						//
-						// 示例：
-						// .dotBleed 1 .dotPoison 1
-						//   -> 对 .dotPoison 报错
-						// ------------------------------------------------------------
-						if (DotKeywordsToCheck.Contains(keyword))
-						{
-							RegexMatch firstDifferentDotMatch = seenDotKeywords
-								.Where(pair => !string.Equals(pair.Key, keyword, StringComparison.Ordinal))
-								.Select(pair => pair.Value)
-								.FirstOrDefault();
-
-							if (firstDifferentDotMatch != null)
-							{
-								string firstDotKeyword = firstDifferentDotMatch.Value;
-
-								yield return new TagSpan<IErrorTag>(
-									new SnapshotSpan(snapshot, line.Start + match.Index, match.Length),
-									new ErrorTag(
-										PredefinedErrorTypeNames.SyntaxError,
-										$"effect写法的流血、腐蚀、愈合、恐惧、延迟扰乱被写在同一行effect时，互相冲突，有且仅有一个效果能够生效，且结果与代码实际顺序无关。" +
-										$"当effect写法的流血、腐蚀、愈合、恐惧、延迟扰乱被写在同一行effect并因此互相冲突时，最终生效者基于一个既定的优先级顺序，该优先级为：腐蚀 > 流血 > 恐惧 > 延迟扰乱 > 愈合。"));
-							}
-
-							// 只记录第一次出现的位置，后续重复出现同一关键字不覆盖。
-							if (!seenDotKeywords.ContainsKey(keyword))
-								seenDotKeywords.Add(keyword, match);
 						}
 
 						if (keyword == ".buff_ids" || keyword == ".set_monster_class_ids")
@@ -1112,134 +975,6 @@ namespace For_the_Darkest_Dungeon.Error
 							}
 						}
 
-						if (keyword == ".skill_instant" || keyword == ".keyStatus" || keyword == ".monsterType")
-						{
-							bool shouldCheckTarget = keyword == ".keyStatus" || keyword == ".monsterType";
-
-							if (keyword == ".skill_instant")
-							{
-								var skillInstantParamMatch = _nextParamRegex.Match(codeText.Substring(match.Index + match.Length));
-								if (skillInstantParamMatch.Success)
-								{
-									string skillInstantQuotedValue = skillInstantParamMatch.Groups[1].Value;
-									string skillInstantPlainValue = skillInstantParamMatch.Groups[2].Value;
-									bool isSkillInstantQuoted = skillInstantParamMatch.Groups[1].Success || skillInstantParamMatch.Value.Contains("\"\"");
-									string skillInstantValue = isSkillInstantQuoted ? skillInstantQuotedValue : skillInstantPlainValue;
-
-									// 保持原有规则：只有 .skill_instant 的参数为小写 true 时才检查目标。
-									shouldCheckTarget = skillInstantValue == "true";
-								}
-							}
-
-							if (shouldCheckTarget && TryGetEffectBlockCodeRange(snapshot, i, out int blockStart, out int blockEnd, out string effectBlockCodeText))
-							{
-								bool hasForbiddenTarget = false;
-								bool hasTargetPerformerInSameEffect = false;
-
-								foreach (RegexMatch sameEffectMatch in _keywordRegex.Matches(effectBlockCodeText))
-								{
-									if (string.Equals(sameEffectMatch.Value, ".target", StringComparison.Ordinal))
-									{
-										var targetParamMatch = _nextParamRegex.Match(effectBlockCodeText.Substring(sameEffectMatch.Index + sameEffectMatch.Length));
-										if (targetParamMatch.Success)
-										{
-											string targetQuotedValue = targetParamMatch.Groups[1].Value;
-											string targetPlainValue = targetParamMatch.Groups[2].Value;
-											bool isTargetQuoted = targetParamMatch.Groups[1].Success || targetParamMatch.Value.Contains("\"\"");
-											string targetValue = isTargetQuoted ? targetQuotedValue : targetPlainValue;
-
-											if (targetValue == "target" || targetValue == "target_enemy_group")
-											{
-												hasForbiddenTarget = true;
-											}
-											else
-											{
-												hasTargetPerformerInSameEffect = true;
-											}
-										}
-									}
-								}
-
-								// .keyStatus/.monsterType 只在目标明确为 target 或 target_enemy_group 时报告。
-								bool shouldReportError = (keyword == ".keyStatus" || keyword == ".monsterType")
-									? hasForbiddenTarget
-									: !hasTargetPerformerInSameEffect;
-
-								if (shouldReportError)
-								{
-									string errorMsg = ".skill_instant类效果要求目标不能是target或target_enemy_group，否则在技能里会引起游戏崩溃或其他严重错误";
-									var errorSpan = new SnapshotSpan(line.Snapshot, line.Start + match.Index, match.Length);
-									yield return new TagSpan<IErrorTag>(errorSpan, new ErrorTag(PredefinedErrorTypeNames.SyntaxError, errorMsg));
-								}
-							}
-						}
-						if (keyword == ".use_item_id")
-						{
-							// 当存在 .use_item_id 时，向前向后扫描所属整个 effect 块，并忽略每行 // 后的注释内容。
-							bool hasUseItemTypeInSameEffect = false;
-
-							if (TryGetEffectBlockCodeRange(snapshot, i, out int blockStart, out int blockEnd, out string effectBlockCodeText))
-							{
-								foreach (RegexMatch sameEffectMatch in _keywordRegex.Matches(effectBlockCodeText))
-								{
-									if (string.Equals(sameEffectMatch.Value, ".use_item_type", StringComparison.Ordinal))
-									{
-										hasUseItemTypeInSameEffect = true;
-										break;
-									}
-								}
-							}
-
-							if (!hasUseItemTypeInSameEffect)
-							{
-								string errorMsg = ".use_item_id要求同一effect内必须同时存在.use_item_type";
-								var errorSpan = new SnapshotSpan(line.Snapshot, line.Start + match.Index, match.Length);
-								yield return new TagSpan<IErrorTag>(errorSpan, new ErrorTag(PredefinedErrorTypeNames.SyntaxError, errorMsg));
-							}
-						}
-
-						if (keyword == ".buff_type")
-						{
-							// 当存在 .buff_type 时，检查同一条 effect 内的 buff 数值与主副类型联动规则。
-							if (TryGetEffectBlockCodeRange(snapshot, i, out int blockStart, out int blockEnd, out string effectBlockCodeText))
-							{
-								string buffTypeValue;
-								string buffAmountValue;
-								string buffSubTypeValue;
-								bool hasBuffTypeValue = TryGetFirstEffectBlockParameterValue(effectBlockCodeText, ".buff_type", out buffTypeValue);
-								bool hasBuffAmount = TryGetFirstEffectBlockParameterValue(effectBlockCodeText, ".buff_amount", out buffAmountValue);
-								bool hasBuffSubType = TryGetFirstEffectBlockParameterValue(effectBlockCodeText, ".buff_sub_type", out buffSubTypeValue);
-
-								if (hasBuffTypeValue)
-								{
-									var errorSpan = new SnapshotSpan(line.Snapshot, line.Start + match.Index, match.Length);
-
-									if (!hasBuffAmount)
-									{
-										yield return new TagSpan<IErrorTag>(errorSpan, new ErrorTag(PredefinedErrorTypeNames.SyntaxError, "buff必须有数值"));
-									}
-
-									if (DarkestEffectsData.MustHaveSubBuffTypes.Contains(buffTypeValue))
-									{
-										if (!hasBuffSubType)
-										{
-											yield return new TagSpan<IErrorTag>(errorSpan, new ErrorTag(PredefinedErrorTypeNames.SyntaxError, buffTypeValue + "类型的buff必须声明buff_sub_type"));
-										}
-									}
-									else if (DarkestEffectsData.BuffTypeToSubTypesMap.ContainsKey(buffTypeValue))
-									{
-										if (hasBuffSubType && !DarkestEffectsData.BuffTypeToSubTypesMap[buffTypeValue].Contains(buffSubTypeValue))
-										{
-											yield return new TagSpan<IErrorTag>(errorSpan, new ErrorTag(PredefinedErrorTypeNames.SyntaxError, buffSubTypeValue + "不属于" + buffTypeValue));
-										}
-									}
-									else if (!DarkestEffectsData.SubFreeBuffTypes.Contains(buffTypeValue) && hasBuffSubType)
-									{
-										yield return new TagSpan<IErrorTag>(errorSpan, new ErrorTag(PredefinedErrorTypeNames.SyntaxError, buffTypeValue + " buff类型没有buff_sub_type"));
-									}
-								}
-							}
-						}
 						if (keyword == ".guard" || keyword == ".clearguarded" || keyword == ".clearguarding")
 						{
 							var guardParamMatch = _nextParamRegex.Match(codeText.Substring(match.Index + match.Length));

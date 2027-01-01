@@ -5,6 +5,7 @@ using Microsoft.VisualStudio.Text.Tagging;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -210,50 +211,30 @@ namespace For_the_Darkest_Dungeon.Error
 			int currentLineNumber,
 			string modeName)
 		{
-			int headerStartLine = FindHeaderStartLineAbove(snapshot, currentLineNumber);
-			if (headerStartLine < 0)
-				return false;
-
-			int headerEndLine = FindHeaderBlockEndLine(snapshot, headerStartLine, currentLineNumber);
-			for (int lineNumber = headerStartLine; lineNumber <= headerEndLine; lineNumber++)
+			int position = snapshot.GetLineFromLineNumber(currentLineNumber).Start.Position;
+			var record = DarkestStaticSyntax.FindRecordAt(snapshot, position);
+			if (record == null)
 			{
-				ITextSnapshotLine line = snapshot.GetLineFromLineNumber(lineNumber);
-				string codeText = GetCodeTextBeforeComment(line.GetText());
-				List<Span> stringSpans = GetStringSpans(codeText);
-
-				foreach (RegexMatch validModesMatch in KeywordRegex.Matches(codeText))
-				{
-					if (!string.Equals(validModesMatch.Value, ".valid_modes", StringComparison.Ordinal) ||
-						stringSpans.Any(span => span.Contains(validModesMatch.Index)))
-						continue;
-
-					foreach (ParsedArgument argument in ParseArgumentsUntilNextKeywordAcrossLines(
-						snapshot,
-						line,
-						validModesMatch.Index + validModesMatch.Length))
-					{
-						if (string.Equals(argument.Value, modeName, StringComparison.Ordinal))
-							return true;
-					}
-				}
+				// Header 允许缩进，行首可能位于记录前的空白中。
+				var line = snapshot.GetLineFromLineNumber(currentLineNumber);
+				record = DarkestStaticSyntax.FindRecordAt(snapshot, line.End.Position - 1);
 			}
-
-			return false;
+			return record != null && record.GetArguments(".valid_modes").Any(token => token.Value == modeName);
 		}
 		/// <summary>
 		/// 从指定行向上寻找最近的 Header 行。
 		///
 		/// 注意：
-		/// - 这里也遵守“// 注释至高优先级”；
+		/// - 这里复用统一词法注释屏蔽；
 		/// - 如果 Header 写在 // 后面，不算 Header；
-		/// - 如果 // 出现在引号内，也仍然从 // 开始截断。
+		/// - 引号内的 // 保持为参数内容，块注释内的 Header 不生效。
 		/// </summary>
 		private int FindHeaderStartLineAbove(ITextSnapshot snapshot, int fromLineNumber)
 		{
 			for (int i = Math.Min(fromLineNumber, snapshot.LineCount - 1); i >= 0; i--)
 			{
 				string lineText = snapshot.GetLineFromLineNumber(i).GetText();
-				string codeText = GetCodeTextBeforeComment(lineText);
+				string codeText = DarkestStaticSyntax.GetCodeText(snapshot, snapshot.GetLineFromLineNumber(i).Start.Position, lineText.Length);
 
 				if (string.IsNullOrWhiteSpace(codeText))
 					continue;
@@ -281,7 +262,7 @@ namespace For_the_Darkest_Dungeon.Error
 			for (int i = scanStartLine; i < snapshot.LineCount; i++)
 			{
 				string lineText = snapshot.GetLineFromLineNumber(i).GetText();
-				string codeText = GetCodeTextBeforeComment(lineText);
+				string codeText = DarkestStaticSyntax.GetCodeText(snapshot, snapshot.GetLineFromLineNumber(i).Start.Position, lineText.Length);
 
 				if (string.IsNullOrWhiteSpace(codeText))
 					continue;
@@ -362,6 +343,12 @@ namespace For_the_Darkest_Dungeon.Error
 			// 避免 GetTags 请求局部范围时返回不相关位置的 Tag。
 			// ------------------------------------------------------------
 			ITextSnapshot wholeSnapshot = spans[0].Snapshot;
+			// 新增检查使用快照级缓存，鼠标拖选不重复分析整份文件。
+			foreach (var diagnostic in (this is InfoErrorTagger
+				? InfoSemanticRules.Validate(wholeSnapshot) : Enumerable.Empty<ITagSpan<IErrorTag>>()).Concat(
+				DarkestStaticSyntax.ValidateRecordLengths(wholeSnapshot, true)))
+				if (spans.Any(requested => requested.IntersectsWith(diagnostic.Span)))
+					yield return diagnostic;
 			foreach (var globalError in ValidateDeathClassMonsterClassConflict(wholeSnapshot, spans))
 				yield return globalError;
 
@@ -376,31 +363,8 @@ namespace For_the_Darkest_Dungeon.Error
 					ITextSnapshotLine line = snapshot.GetLineFromLineNumber(i);
 					string lineText = line.GetText();
 
-					// 注释至高优先级：只要本行出现 //，后面全部不参与任何报错判断。
-					// 注意：即使 // 在引号内部，也从 // 开始截断。
-					int commentIndex = lineText.IndexOf("//", StringComparison.Ordinal);
-					string codeText = commentIndex >= 0
-						? lineText.Substring(0, commentIndex)
-						: lineText;
-
-					// 单行长度包含代码区的空格和制表符，但不统计 // 后的注释内容。
-					const string lineLengthMessage = "单行长度大于511字符将发生就截断，请使用分行写法缩短单行长度";
-					if (codeText.Length == 511)
-					{
-						yield return CreateWarning(
-							snapshot,
-							line.Start.Position,
-							codeText.Length,
-							lineLengthMessage);
-					}
-					else if (codeText.Length > 511)
-					{
-						yield return CreateError(
-							snapshot,
-							line.Start.Position,
-							codeText.Length,
-							lineLengthMessage);
-					}
+					// 统一词法注释屏蔽，支持块注释并保留引号内的 //。
+					string codeText = DarkestStaticSyntax.GetCodeText(snapshot, line.Start.Position, line.Length);
 
 					// 空行、纯注释行直接跳过。
 					if (string.IsNullOrWhiteSpace(codeText))
@@ -516,7 +480,7 @@ namespace For_the_Darkest_Dungeon.Error
 							(keyword == ".force_selection" || keyword == ".counts_towards_skill_limit"))
 						{
 							string suggestion = keyword == ".force_selection"
-								? "无论是否设置 .force_selection 或将其设为 true / false，此位置的技能都会无视一切限制，显示在战斗中的移动位置。"
+								? "无论是否设置 .force_selection 或将其设为 true / false，此技能都会出现在战斗中的移动位置，显示不受 .valid_modes 限制；战斗内使用仍受站位、禁用、次数和生命值等限制。"
 								: "无论是否填写 .counts_towards_skill_limit 或将其设为 true / false，此位置的技能都不会计入技能数量限制。";
 							yield return CreateSuggestion(snapshot, line.Start.Position + match.Index, match.Length, suggestion);
 						}
@@ -669,7 +633,7 @@ namespace For_the_Darkest_Dungeon.Error
 
 				// 复用当前文件的注释规则：
 				// 只检查 // 前面的内容。
-				string codeText = GetCodeTextBeforeComment(lineText);
+				string codeText = DarkestStaticSyntax.GetCodeText(snapshot, snapshot.GetLineFromLineNumber(i).Start.Position, lineText.Length);
 
 				if (string.IsNullOrWhiteSpace(codeText))
 					continue;
@@ -841,12 +805,12 @@ namespace For_the_Darkest_Dungeon.Error
 			}
 
 			int currentKeywordStart = line.Start.Position + keywordMatch.Index;
-			string previousKeyword = FindPreviousDotKeyword(snapshot, currentKeywordStart);
-
-			if (body.Any(char.IsDigit) &&
-				string.Equals(previousKeyword, ".target", StringComparison.OrdinalIgnoreCase))
+			var record = DarkestStaticSyntax.FindRecordAt(snapshot, currentKeywordStart);
+			var previous = record?.Tokens.LastOrDefault(token => token.Start < currentKeywordStart);
+			// 仅裸 .target 后紧接含数字的动态字段会被掩码读取路径误吃。
+			if (body.Any(char.IsDigit) && previous?.IsKeyword == true && previous.Value == ".target")
 			{
-				errorMsg = $"模式差分effect '{keyword}' 紧跟 .target 时，模式名中不能包含数字，否则可能导致识别错误。建议在这两者之间插入.valid_modes或其他内容";
+				errorMsg = $"模式差分effect '{keyword}' 紧跟没有参数的 .target 时，模式名中的数字可能被读为目标掩码；自目标请省略 .target，或为 .target 填写正确的有效目标。";
 				return false;
 			}
 
@@ -920,11 +884,16 @@ namespace For_the_Darkest_Dungeon.Error
 			string keyword,
 			int keywordEndIndex)
 		{
-			const int maxArgumentCount = 6;
+			int maxArgumentCount = DarkestGameCompatibility.UseLegacyWin32 ? 6 : 12;
 			List<ParsedArgument> arguments = ParseArgumentsUntilNextKeywordAcrossLines(
 				snapshot,
 				line,
 				keywordEndIndex);
+
+			foreach (var argument in arguments)
+				if (Encoding.UTF8.GetByteCount(argument.Value) > 63)
+					yield return CreateError(snapshot, argument.StartPosition, argument.Length,
+						$"模式差分 effect {keyword} 的引用名称不能超过 63 个 UTF-8 字节");
 
 			if (arguments.Count > maxArgumentCount)
 			{
@@ -979,8 +948,8 @@ namespace For_the_Darkest_Dungeon.Error
 			// 单字符串长度检查。
 			//
 			// 规则：
-			// - 如果当前 Header + Keyword 存在于 SingleString32，则最大长度为 32；
-			// - 如果当前 Header + Keyword 存在于 SingleString64，则最大长度为 64；
+			// - 如果当前 Header + Keyword 存在于 SingleString32，则净容量为 31 UTF-8 字节；
+			// - 如果当前 Header + Keyword 存在于 SingleString64，则净容量为 63 UTF-8 字节；
 			// - 长度刚好等于上限：Warning；
 			// - 长度超过上限：SyntaxError。
 			//
@@ -1113,7 +1082,7 @@ namespace For_the_Darkest_Dungeon.Error
 		/// .disabled_popup_text_types 特判。
 		///
 		/// 规则：
-		/// - 参数数量最多等于标准列表数量，目前是 54；
+		/// - 参数数量按目标版本选择：旧版 54、新版 57；
 		/// - 参数必须存在于标准列表；
 		/// - 参数不能重复；
 		/// - 因为不存在任何合法的带空格参数，所以引号内部出现空格 / 制表符也报错。
@@ -1127,15 +1096,24 @@ namespace For_the_Darkest_Dungeon.Error
 			var validSet = new HashSet<string>(validValues, StringComparer.Ordinal);
 			var usedSet = new HashSet<string>(StringComparer.Ordinal);
 
-			if (args.Count > validValues.Count)
+			if (args.Count > 0)
 			{
-				ParsedArgument firstExtraArg = args[validValues.Count];
+				var record = DarkestStaticSyntax.FindRecordAt(snapshot, args[0].StartPosition);
+				var following = record?.Tokens.FirstOrDefault(token => token.IsKeyword && token.Start > args[0].StartPosition);
+				if (following != null)
+					yield return CreateWarning(snapshot, following.Start, following.Length,
+						".disabled_popup_text_types 建议放在本条 Header 的末尾，避免后续参数进入弹出文本类型读取词槽。");
+			}
+			int capacity = DarkestGameCompatibility.UseLegacyWin32 ? 54 : 57;
+			if (args.Count > capacity)
+			{
+				ParsedArgument firstExtraArg = args[capacity];
 
 				yield return CreateError(
 					snapshot,
 					firstExtraArg.StartPosition,
 					firstExtraArg.Length,
-					$"{keyword} 参数数量不能超过 {validValues.Count} 个，当前数量为 {args.Count}");
+					$"{keyword} 参数数量不能超过 {capacity} 个，当前数量为 {args.Count}");
 			}
 
 			foreach (ParsedArgument arg in args)
@@ -1237,7 +1215,7 @@ namespace For_the_Darkest_Dungeon.Error
 		/// - 下一个 header；
 		/// - 文件结尾。
 		///
-		/// 只支持一种注释：//。
+		/// 统一支持行注释和块注释，注释中的关键字不参与参数解析。
 		/// 行首 // 视为整行注释，直接跳过。
 		/// 行内 // 会截断当前行后续内容。
 		/// 但字符串内部的 // 不视为注释。
@@ -1248,94 +1226,20 @@ namespace For_the_Darkest_Dungeon.Error
 			int startIndexInLine)
 		{
 			var result = new List<ParsedArgument>();
-
-			int lineNumber = startLine.LineNumber;
-			int posInLine = startIndexInLine;
-
-			while (lineNumber < snapshot.LineCount)
+			int start = startLine.Start.Position + startIndexInLine;
+			var record = DarkestStaticSyntax.FindRecordAt(snapshot, Math.Max(0, start - 1));
+			if (record == null) return result;
+			foreach (var token in record.Tokens)
 			{
-				ITextSnapshotLine line = snapshot.GetLineFromLineNumber(lineNumber);
-				string lineText = line.GetText();
-
-				int commentIndex = lineText.IndexOf(
-					"//",
-					Math.Min(posInLine, lineText.Length),
-					StringComparison.Ordinal);
-
-				int end = commentIndex >= 0 ? commentIndex : lineText.Length;
-				string codeText = lineText.Substring(0, end);
-
-				if (string.IsNullOrWhiteSpace(codeText))
+				if (token.Start < start) continue;
+				if (token.IsKeyword) break;
+				result.Add(new ParsedArgument
 				{
-					lineNumber++;
-					posInLine = 0;
-					continue;
-				}
-
-				if (lineNumber != startLine.LineNumber)
-				{
-					RegexMatch headerMatch = HeaderRegex.Match(codeText);
-					if (headerMatch.Success)
-						break;
-				}
-
-				List<Span> stringSpans = GetStringSpans(codeText);
-
-				int pos = Math.Min(posInLine, end);
-
-				while (pos < end)
-				{
-					while (pos < end && char.IsWhiteSpace(lineText[pos]))
-						pos++;
-
-					if (pos >= end)
-						break;
-
-					if (IsKeywordStartAt(lineText, pos, stringSpans))
-						return result;
-
-					if (lineText[pos] == '"')
-					{
-						int quoteStart = pos;
-						int quoteEnd = lineText.IndexOf('"', quoteStart + 1);
-
-						if (quoteEnd < 0 || quoteEnd > end)
-							quoteEnd = end;
-
-						int valueStart = quoteStart + 1;
-						int valueLength = Math.Max(0, quoteEnd - valueStart);
-
-						result.Add(new ParsedArgument
-						{
-							StartPosition = line.Start.Position + valueStart,
-							Length = valueLength,
-							Value = lineText.Substring(valueStart, valueLength)
-						});
-
-						pos = quoteEnd < end ? quoteEnd + 1 : end;
-					}
-					else
-					{
-						int argStart = pos;
-
-						while (pos < end && !char.IsWhiteSpace(lineText[pos]))
-							pos++;
-
-						int argLength = pos - argStart;
-
-						result.Add(new ParsedArgument
-						{
-							StartPosition = line.Start.Position + argStart,
-							Length = argLength,
-							Value = lineText.Substring(argStart, argLength)
-						});
-					}
-				}
-
-				lineNumber++;
-				posInLine = 0;
+					StartPosition = token.Start + (token.IsQuoted ? 1 : 0),
+					Length = token.Value.Length,
+					Value = token.Value
+				});
 			}
-
 			return result;
 		}
 
@@ -1607,25 +1511,25 @@ namespace For_the_Darkest_Dungeon.Error
 		{
 			if (DarkestInfoData.SingleString32.Contains((currentHeader, keyword)))
 			{
-				maxLength = 32;
+				maxLength = 31;
 				return true;
 			}
 
 			if (DarkestInfoData.SingleString64.Contains((currentHeader, keyword)))
 			{
-				maxLength = 64;
+				maxLength = 63;
 				return true;
 			}
 
 			if (DarkestInfoData.SingleString128.Contains((currentHeader, keyword)))
 			{
-				maxLength = 128;
+				maxLength = 127;
 				return true;
 			}
 
 			if (DarkestInfoData.SingleString512.Contains((currentHeader, keyword)))
 			{
-				maxLength = 512;
+				maxLength = 511;
 				return true;
 			}
 
@@ -1635,7 +1539,7 @@ namespace For_the_Darkest_Dungeon.Error
 
 		/// <summary>
 		/// 获取 mode 名相关关键字的自定义长度阈值。
-		/// 规则统一为：长度大于 32 字符时 warning，超过 64 字符时 Error。
+		/// 规则统一为：mode 定义最多 31 字节；技能引用大于 31 字节 warning，超过 63 字节 Error。
 		/// </summary>
 		private bool TryGetModeNameLengthThresholds(
 			string currentHeader,
@@ -1643,8 +1547,8 @@ namespace For_the_Darkest_Dungeon.Error
 			out int warningLength,
 			out int errorLength)
 		{
-			warningLength = 32;
-			errorLength = 64;
+			warningLength = 31;
+			errorLength = currentHeader == "mode:" ? 31 : 63;
 
 			// mode: .id 的参数本身就是 mode 名，需要使用统一的新阈值规则。
 			if (currentHeader == "mode:" && keyword == ".id")
@@ -1676,26 +1580,7 @@ namespace For_the_Darkest_Dungeon.Error
 			out int maxArgs,
 			out int maxLength)
 		{
-			if (DarkestInfoData.MultiStringLengthRules.TryGetValue(
-				(currentHeader, keyword),
-				out var rule))
-			{
-				maxArgs = rule.MaxArgs;
-				maxLength = rule.MaxLength;
-				return true;
-			}
-
-			maxArgs = 0;
-			maxLength = 0;
-
-			// 针对模式 eff 的特判
-			if (AllowedEffectsHeaders.Contains(currentHeader) && keyword.EndsWith("_effects"))
-			{
-				maxArgs = 6;
-				maxLength = 64;
-				return true;
-			}
-			return false;
+			return InfoCapacityRules.TryGet(currentHeader, keyword, out maxArgs, out maxLength);
 		}
 
 		/// <summary>
@@ -1710,7 +1595,8 @@ namespace For_the_Darkest_Dungeon.Error
 				(currentHeader, keyword),
 				out var rule))
 			{
-				maxArgs = rule;
+				maxArgs = currentHeader == "death_class:" && keyword == ".random_monster_class_chances"
+					? (DarkestGameCompatibility.UseLegacyWin32 ? 4 : 8) : rule;
 				return true;
 			}
 
@@ -1748,19 +1634,19 @@ namespace For_the_Darkest_Dungeon.Error
 
 			// ParsedArgument.Value 对引号参数来说是引号内部内容；
 			// 对无引号参数来说是参数本身。
-			// 这里排除空白字符，避免 "abc def" 被长度计算成包含空格。
-			int actualLength = arg.Value.Count(c => !char.IsWhiteSpace(c));
+			// 净值按 UTF-8 字节计数，内部空白保留，外层引号不计。
+			int actualLength = Encoding.UTF8.GetByteCount(arg.Value);
 
 			if (TryGetModeNameLengthThresholds(currentHeader, keyword, out int warningLength, out int errorLength))
 			{
-				// mode 名相关关键字使用双阈值：大于 32 字符 warning，超过 64 字符 Error。
+				// mode 定义与技能引用分别按净 UTF-8 字节容量检查。
 				if (actualLength > errorLength)
 				{
 					yield return CreateError(
 						snapshot,
 						arg.StartPosition,
 						arg.Length,
-						$"{currentHeader} 的 {keyword} 参数 '{arg.Value}' 长度不能超过 {errorLength} 个字符，当前长度为 {actualLength}");
+						$"{currentHeader} 的 {keyword} 参数 '{arg.Value}' 长度不能超过 {errorLength} 个 UTF-8 字节，当前长度为 {actualLength}");
 				}
 				else if (actualLength > warningLength)
 				{
@@ -1768,7 +1654,7 @@ namespace For_the_Darkest_Dungeon.Error
 						snapshot,
 						arg.StartPosition,
 						arg.Length,
-						$"{currentHeader} 的 {keyword} 参数 '{arg.Value}' 长度已经超过 {warningLength} 个字符，当前长度为 {actualLength}，建议缩短");
+						$"{currentHeader} 的 {keyword} 参数 '{arg.Value}' 长度已经超过 {warningLength} 个 UTF-8 字节，当前长度为 {actualLength}，建议缩短");
 				}
 			}
 			else if (actualLength == maxLength)
@@ -1785,7 +1671,7 @@ namespace For_the_Darkest_Dungeon.Error
 					snapshot,
 					arg.StartPosition,
 					arg.Length,
-					$"{currentHeader} 的 {keyword} 参数 '{arg.Value}' 长度不能超过 {maxLength} 个字符，当前长度为 {actualLength}");
+					$"{currentHeader} 的 {keyword} 参数 '{arg.Value}' 长度不能超过 {maxLength} 个 UTF-8 字节，当前长度为 {actualLength}");
 			}
 		}
 
@@ -1793,7 +1679,7 @@ namespace For_the_Darkest_Dungeon.Error
 		/// 针对多字符串参数做数量和长度检查。
 		/// 注意：
 		/// ParsedArgument.Value 已经去掉了外层引号。
-		/// 长度计算时排除空白字符，和当前单字符串长度检查保持一致。
+		/// 长度按 UTF-8 字节计数，内部空白也参与计算。
 		/// </summary>
 		private IEnumerable<ITagSpan<IErrorTag>> ValidateMultiStringLength(
 			ITextSnapshot snapshot,
@@ -1808,7 +1694,7 @@ namespace For_the_Darkest_Dungeon.Error
 				yield break;
 
 			bool canExKeyword = (keyword == ".damage_heal_base_class_ids" || keyword == ".incompatible_class_ids") ? true : false;
-			bool sugLessKeyword = (currentHeader == "spawn:" && keyword == ".effects") ? true : false;
+
 
 			// 参数数量检查：超过允许数量时，特判关键字只保留 warning，不再重复给出 error。
 			if (args.Count > maxArgs)
@@ -1821,7 +1707,7 @@ namespace For_the_Darkest_Dungeon.Error
 						snapshot,
 						firstExtraArg.StartPosition,
 						firstExtraArg.Length,
-						$"{currentHeader} 的 {keyword} 参数数量理论上不能超过 {maxArgs} 个，但是实际上似乎可以超出，此处仍然建议使用分行避免超量使用参数");
+						$"{currentHeader} 的 {keyword} 参数数量超过当前版本的 {maxArgs} 个有效槽位，超出部分可能不被读取；请减少单条记录参数，并核对该字段的分行规则");
 				}
 				else
 				{
@@ -1833,33 +1719,21 @@ namespace For_the_Darkest_Dungeon.Error
 				}
 			}
 
-			// spawn 特判
-			if (sugLessKeyword && args.Count > (int)Math.Floor((double)maxArgs/2))
-			{
-				ParsedArgument firstSuggestArg = args[(int)Math.Floor((double)maxArgs / 2)];
-
-				yield return CreateWarning(
-					snapshot,
-					firstSuggestArg.StartPosition,
-					firstSuggestArg.Length,
-					$"{currentHeader} 的 {keyword} 参数数量不建议超过 {(int)Math.Floor((double)maxArgs / 2)} 个");
-			}
-
 			// 单个参数长度检查。
 			foreach (ParsedArgument arg in args)
 			{
-				int actualLength = arg.Value.Count(c => !char.IsWhiteSpace(c));
+				int actualLength = Encoding.UTF8.GetByteCount(arg.Value);
 
 				if (TryGetModeNameLengthThresholds(currentHeader, keyword, out int warningLength, out int errorLength))
 				{
-					// mode 名相关关键字使用双阈值：大于 32 字符 warning，超过 64 字符 Error。
+					// mode 定义与技能引用分别按净 UTF-8 字节容量检查。
 					if (actualLength > errorLength)
 					{
 						yield return CreateError(
 							snapshot,
 							arg.StartPosition,
 							arg.Length,
-							$"{currentHeader} 的 {keyword} 参数 '{arg.Value}' 长度不能超过 {errorLength} 个字符，当前长度为 {actualLength}");
+							$"{currentHeader} 的 {keyword} 参数 '{arg.Value}' 长度不能超过 {errorLength} 个 UTF-8 字节，当前长度为 {actualLength}");
 					}
 					else if (actualLength > warningLength)
 					{
@@ -1867,7 +1741,7 @@ namespace For_the_Darkest_Dungeon.Error
 							snapshot,
 							arg.StartPosition,
 							arg.Length,
-							$"{currentHeader} 的 {keyword} 参数 '{arg.Value}' 长度已经超过 {warningLength} 个字符，当前长度为 {actualLength}，建议缩短");
+							$"{currentHeader} 的 {keyword} 参数 '{arg.Value}' 长度已经超过 {warningLength} 个 UTF-8 字节，当前长度为 {actualLength}，建议缩短");
 					}
 				}
 				else if (actualLength == maxLength)
@@ -1884,7 +1758,7 @@ namespace For_the_Darkest_Dungeon.Error
 						snapshot,
 						arg.StartPosition,
 						arg.Length,
-						$"{currentHeader} 的 {keyword} 参数 '{arg.Value}' 长度不能超过 {maxLength} 个字符，当前长度为 {actualLength}");
+						$"{currentHeader} 的 {keyword} 参数 '{arg.Value}' 长度不能超过 {maxLength} 个 UTF-8 字节，当前长度为 {actualLength}");
 				}
 			}
 		}
